@@ -27,6 +27,10 @@ BANK_METHOD = {
     "ingreso transferencia": "transferencia",
     "transferencia": "transferencia",
     "transbank": "transbank",
+    # TUU (desde 16-dic-2026): una fila por venta en la planilla, con el monto del pago (sin propina);
+    # la propina va en otra fila (categoría Propinas, origen tuu) y calza con la propina de la app.
+    "ingreso tuu": "tuu",
+    "propinas": "tuu",
 }
 # Razón banco/app aceptada por método (neto de comisión). Medido en octubre 2026 contra el portal de Transbank:
 # Transbank 98,4%-99,3% (crédito/débito), MercadoPago 94,4%-96,5%, transferencia 100%. Las bandas no se tocan
@@ -35,6 +39,7 @@ RATIO = {
     "transferencia": (0.999, 1.001),
     "mercadopago": (0.93, 0.972),
     "transbank": (0.975, 0.995),
+    "tuu": (0.999, 1.001),  # la planilla registra la venta bruta de TUU; la comisión llega con el abono
 }
 # Comisión + IVA que descuenta Transbank, medida contra el portal (oct-2026): crédito $1.219 sobre $76.990;
 # débito/prepago $858 sobre $131.067. Con el medio de pago de cada venta, el abono se explica al peso.
@@ -46,7 +51,7 @@ TBK_BOOKING_BEFORE = timedelta(minutes=45)  # la reserva web se crea justo antes
 TBK_BOOKING_AFTER = timedelta(minutes=5)
 TBK_AMOUNT_TOL_DAYS = 3
 DIAS = ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"]
-METHOD_LABEL = {"mercadopago": "MercadoPago", "transferencia": "Transferencia", "transbank": "Transbank"}
+METHOD_LABEL = {"mercadopago": "MercadoPago", "transferencia": "Transferencia", "transbank": "Transbank", "tuu": "TUU"}
 MAX_SUBSET = 5
 LAG_BEFORE = 10  # el pago en la app puede estar hasta N días antes del abono
 LAG_AFTER = 3
@@ -247,10 +252,40 @@ def _mp_pass(mp: List[Dict], app: List[Dict], rides: List[Dict]) -> List[Dict]:
     return out
 
 
+def _group_tuu(bank_rows: List[Dict], app_rows: List[Dict]) -> tuple:
+    """TUU se cuadra por día: la planilla parte cada venta en 'Ingreso TUU' + fila de propina (neta de IVA) y la app
+    en pago + propina; solo la suma de cada día coincide al peso (ej. venta de $172.773 = 159.575 + 13.198 en la
+    planilla y 157.067 + 15.706 en la app). Se reemplazan ambos lados por una fila por día."""
+    keep_bank, by_day_bank = [], {}
+    for r in bank_rows:
+        if BANK_METHOD.get((r["categor_a_2"] or "").lower()) == "tuu":
+            d = _to_date(r["fecha"])
+            g = by_day_bank.setdefault(d, {**r, "fecha": d, "abonos": 0.0, "descripci_n": "TUU ventas del día", "categor_a_2": "Ingreso TUU"})
+            g["abonos"] += float(r["abonos"])
+        else:
+            keep_bank.append(r)
+    keep_app, by_day_app = [], {}
+    for r in app_rows:
+        if (r["method"] or "").lower() == "tuu":
+            d = _to_date(r["pdate"])
+            g = by_day_app.setdefault(d, {**r, "pdate": d, "amount": 0.0, "idx": 1, "auth": "", "_names": [], "_ids": []})
+            g["amount"] += float(r["amount"])
+            g["_names"].append(str(r["nombre_cliente"]))
+            g["_ids"].append(str(r["booking_id"]))
+        else:
+            keep_app.append(r)
+    for g in by_day_app.values():
+        g["nombre_cliente"] = "; ".join(dict.fromkeys(n.replace(" (propina)", "") for n in g.pop("_names")))
+        g["booking_id"] = ",".join(dict.fromkeys(g.pop("_ids")))
+        g["paseo"] = g["pdate"]
+    return keep_bank + list(by_day_bank.values()), keep_app + list(by_day_app.values())
+
+
 def reconcile(bank_rows: List[Dict], app_rows: List[Dict], start: date, end: date,
               tbk_sales: Optional[List[Dict]] = None, bookings: Optional[List[Dict]] = None,
               mp_payments: Optional[List[Dict]] = None, rides: Optional[List[Dict]] = None) -> Dict[str, Any]:
     """bank_rows: fecha, abonos, descripci_n, categor_a_2. app_rows: booking_id, nombre_cliente, paseo, method, amount, pdate."""
+    bank_rows, app_rows = _group_tuu(bank_rows, app_rows)
     bank = []
     for r in bank_rows:
         method = BANK_METHOD.get((r["categor_a_2"] or "").lower())
@@ -504,7 +539,8 @@ class WeeklyReconciliationMonitor(BaseMonitor):
         sunday = monday + timedelta(days=6)
         bank = await self.db.execute_query(
             """SELECT fecha, descripci_n, abonos, categor_a_2 FROM flujo_caja_actual
-               WHERE fecha BETWEEN %s AND %s AND abonos > 0 AND categor_a_1 = 'Ingreso Operativo'""",
+               WHERE fecha BETWEEN %s AND %s AND abonos > 0
+                 AND (categor_a_1 = 'Ingreso Operativo' OR (categor_a_1 = 'Propinas' AND lower(coalesce(origen, '')) = 'tuu'))""",
             (monday - timedelta(days=LOOKBACK), sunday + timedelta(days=LAG_AFTER)))
         app_params = (monday - timedelta(days=LOOKBACK + LAG_BEFORE), sunday + timedelta(days=LAG_AFTER))
         app_sql = """SELECT a.id AS booking_id, a.nombre_cliente, a.fecha AS paseo, lower(x.value->>'method') AS method,
